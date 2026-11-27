@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Comb Delays</title>
+<style>
+  :root {
+    --bg: #111;
+    --fg: #eee;
+    --muted: #888;
+    --accent: #e8553d;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1.5rem;
+    padding: 1.5rem;
+    text-align: center;
+  }
+  h1 { font-size: 1rem; font-weight: 500; letter-spacing: .15em; text-transform: uppercase; margin: 0; color: var(--muted); }
+  #power {
+    width: 9rem; height: 9rem;
+    border-radius: 50%;
+    border: 3px solid var(--muted);
+    background: transparent;
+    color: var(--muted);
+    font-size: 1.4rem;
+    letter-spacing: .1em;
+    cursor: pointer;
+    transition: all .2s;
+  }
+  #power:hover:not(:disabled) { border-color: var(--fg); color: var(--fg); }
+  #power[aria-pressed="true"] {
+    border-color: var(--accent);
+    color: var(--accent);
+    box-shadow: 0 0 2rem rgba(232, 85, 61, .35);
+  }
+  #power:disabled { opacity: .5; cursor: wait; }
+  #status { min-height: 1.4em; color: var(--muted); font-size: .95rem; }
+  #status.error { color: #ff7b72; }
+  p.note { max-width: 28rem; color: var(--muted); font-size: .85rem; line-height: 1.5; margin: 0; }
+</style>
+</head>
+<body>
+  <h1>Comb Delays</h1>
+  <button id="power" aria-pressed="false">OFF</button>
+  <div id="status" role="status" aria-live="polite">Click to start the microphone input.</div>
+  <p class="note">
+    Use headphones: the delays feed back for up to a minute, so speakers and a
+    microphone in the same room will quickly build up feedback.
+    Turning the app off clears all delay lines.
+  </p>
+
+<script>
+/*
+  Web Audio port of:
+
+  Ndef(\var, {
+    var sig = SoundIn.ar();
+    sig = CombC.ar(sig,1,1,60) + CombC.ar(sig,0.9,0.9,60) + CombC.ar(sig,1,0.8,60);
+    sig = Splay.ar(sig);
+    Limiter.ar(sig,0.5);
+  }).play;
+*/
+
+const COMBS = [
+  { maxDelay: 1.0, delay: 1.0, decay: 60 },
+  { maxDelay: 0.9, delay: 0.9, decay: 60 },
+  { maxDelay: 1.0, delay: 0.8, decay: 60 },
+];
+const LIMIT_LEVEL = 0.5;
+
+// Lookahead peak limiter (roughly like SC's Limiter: 10 ms lookahead)
+const LIMITER_SRC = `
+class Limiter extends AudioWorkletProcessor {
+  constructor(options) {
+    super();
+    const o = (options && options.processorOptions) || {};
+    this.level = o.level || 0.5;
+    this.la = Math.max(1, Math.round(sampleRate * 0.01));
+    this.bufL = new Float32Array(this.la);
+    this.bufR = new Float32Array(this.la);
+    this.peaks = new Float32Array(this.la);
+    this.pos = 0;
+    this.gain = 1;
+    this.atk = 1 - Math.exp(-1 / (0.003 * sampleRate));
+    this.rel = 1 - Math.exp(-1 / (0.05 * sampleRate));
+  }
+  process(inputs, outputs) {
+    const inp = inputs[0], out = outputs[0];
+    const n = out[0].length;
+    const inL = inp[0], inR = inp[1] || inp[0];
+    const lvl = this.level, la = this.la;
+    for (let i = 0; i < n; i++) {
+      const l = inL ? inL[i] : 0;
+      const r = inR ? inR[i] : 0;
+      const p = Math.max(Math.abs(l), Math.abs(r));
+      const dl = this.bufL[this.pos], dr = this.bufR[this.pos];
+      this.bufL[this.pos] = l;
+      this.bufR[this.pos] = r;
+      this.peaks[this.pos] = p;
+      this.pos = (this.pos + 1) % la;
+      let m = 0;
+      for (let j = 0; j < la; j++) if (this.peaks[j] > m) m = this.peaks[j];
+      const target = m > lvl ? lvl / m : 1;
+      this.gain += (target - this.gain) * (target < this.gain ? this.atk : this.rel);
+      let ol = dl * this.gain, or = dr * this.gain;
+      // safety clip so nothing ever exceeds the limit
+      ol = Math.max(-lvl, Math.min(lvl, ol));
+      or = Math.max(-lvl, Math.min(lvl, or));
+      out[0][i] = ol;
+      if (out[1]) out[1][i] = or;
+    }
+    return true;
+  }
+}
+registerProcessor('limiter', Limiter);
+`;
+
+const btn = document.getElementById('power');
+const statusEl = document.getElementById('status');
+
+let ctx = null;
+let stream = null;
+let master = null;
+let running = false;
+let busy = false;
+
+function setStatus(text, isError = false) {
+  statusEl.textContent = text;
+  statusEl.classList.toggle('error', isError);
+}
+
+async function start() {
+  stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: false,
+      noiseSuppression: false,
+      autoGainControl: false,
+      channelCount: { ideal: 1 },
+    },
+  });
+
+  // A fresh AudioContext every time = fresh, empty delay lines.
+  ctx = new AudioContext({ latencyHint: 'interactive' });
+  await ctx.resume();
+
+  const blobUrl = URL.createObjectURL(new Blob([LIMITER_SRC], { type: 'application/javascript' }));
+  try {
+    await ctx.audioWorklet.addModule(blobUrl);
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
+
+  // SoundIn.ar() -> first input channel
+  const src = ctx.createMediaStreamSource(stream);
+  const splitter = ctx.createChannelSplitter(2);
+  src.connect(splitter);
+
+  // Splay: spread across the stereo field, equal-power, level compensated by 1/sqrt(n)
+  const n = COMBS.length;
+  const mix = ctx.createGain();
+  mix.gain.value = 1 / Math.sqrt(n);
+
+  COMBS.forEach((c, i) => {
+    // CombC: delay line with feedback so the signal decays by 60 dB over `decay` seconds
+    const delay = ctx.createDelay(c.maxDelay);
+    delay.delayTime.value = c.delay;
+    const fb = ctx.createGain();
+    fb.gain.value = Math.pow(0.001, c.delay / c.decay);
+
+    splitter.connect(delay, 0);
+    delay.connect(fb);
+    fb.connect(delay);
+
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = n === 1 ? 0 : -1 + (2 * i) / (n - 1);
+    delay.connect(pan);
+    pan.connect(mix);
+  });
+
+  const limiter = new AudioWorkletNode(ctx, 'limiter', {
+    numberOfInputs: 1,
+    numberOfOutputs: 1,
+    outputChannelCount: [2],
+    processorOptions: { level: LIMIT_LEVEL },
+  });
+
+  master = ctx.createGain();
+  master.gain.value = 0;
+
+  mix.connect(limiter);
+  limiter.connect(master);
+  master.connect(ctx.destination);
+
+  // short fade-in to avoid a click
+  master.gain.setTargetAtTime(1, ctx.currentTime, 0.02);
+}
+
+async function stop() {
+  if (master && ctx) {
+    master.gain.setTargetAtTime(0, ctx.currentTime, 0.015);
+    await new Promise(r => setTimeout(r, 120));
+  }
+  // Closing the context destroys all delay lines, so nothing lingers.
+  if (ctx) { try { await ctx.close(); } catch (e) {} }
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  ctx = null; stream = null; master = null;
+}
+
+btn.addEventListener('click', async () => {
+  if (busy) return;
+  busy = true;
+  btn.disabled = true;
+  try {
+    if (!running) {
+      setStatus('Starting…');
+      await start();
+      running = true;
+      btn.textContent = 'ON';
+      btn.setAttribute('aria-pressed', 'true');
+      setStatus('Running. Make some sound.');
+    } else {
+      await stop();
+      running = false;
+      btn.textContent = 'OFF';
+      btn.setAttribute('aria-pressed', 'false');
+      setStatus('Off. Delay lines cleared.');
+    }
+  } catch (err) {
+    console.error(err);
+    await stop();
+    running = false;
+    btn.textContent = 'OFF';
+    btn.setAttribute('aria-pressed', 'false');
+    const denied = err && (err.name === 'NotAllowedError' || err.name === 'SecurityError');
+    setStatus(
+      denied
+        ? 'Microphone access was blocked. Allow it in the browser and try again.'
+        : 'Could not start: ' + (err && err.message ? err.message : err),
+      true
+    );
+  } finally {
+    busy = false;
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>
